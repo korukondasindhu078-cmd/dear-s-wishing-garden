@@ -1,21 +1,23 @@
 const $=id=>document.getElementById(id);
 const names={me:CONFIG.me,siddu:CONFIG.them,ours:"Together"};
-const colors={me:"#ffb45c",siddu:"#a9d8ff",ours:"#ff8fab"};
 const base=CONFIG.url.trim().replace(/\/(rest\/v1)?\/?$/,"");
 let phrase=decodeURIComponent(location.hash.slice(1)),who="me",wishes=[],busy=false,pending=null,entered=false;
 try{phrase=phrase||localStorage.getItem("gardenPhrase")||""}catch(e){}
-const born={},say=t=>$("status").textContent=t;
+const say=t=>$("status").textContent=t;
 async function api(path,body){
-  const r=await fetch(base+"/rest/v1/"+path,{method:body?"POST":"GET",cache:"no-store",
+  const stop=new AbortController(),timer=setTimeout(()=>stop.abort(),15000);
+  try{
+  const r=await fetch(base+"/rest/v1/"+path,{signal:stop.signal,method:body?"POST":"GET",cache:"no-store",
     headers:{apikey:CONFIG.key.trim(),"x-garden":phrase,"Content-Type":"application/json",...(body&&{Prefer:"return=minimal"})},
     body:body&&JSON.stringify(body)});
   if(!r.ok){const e=new Error((await r.json().catch(()=>({}))).message||r.status);e.status=r.status;throw e}
-  return body?null:r.json();
+  return body?null:await r.json();
+  }finally{clearTimeout(timer)}
 }
 async function load(){
   if(busy||!entered||document.hidden)return;busy=true;
   try{const rows=[];for(;;){const page=await api(`wishes?select=*&order=created_at,id&limit=500&offset=${rows.length}`);rows.push(...page);if(page.length<500)break}
-    wishes=rows;say(rows.length?`Connected · ${rows.length} wish${rows.length>1?"es":""} in our garden`:"Connected · the garden is waiting for its first wish");
+    wishes=rows;sync();say(rows.length?`Connected · ${rows.length} wish${rows.length>1?"es":""} in our garden`:"Connected · the garden is waiting for its first wish");
   }catch(e){say("Can’t reach the garden: "+e.message)}
   busy=false;
 }
@@ -39,8 +41,8 @@ $("release").onclick=async()=>{
   if(!pending||pending.message!==message||pending.author!==who)pending={id:uuid(),author:who,message};
   $("release").disabled=true;say("Releasing…");
   try{await api("wishes",pending).catch(e=>{if(e.status!==409)throw e});
-    born[pending.id]=performance.now();wishes.push({...pending,created_at:new Date().toISOString()});
-    pending=null;$("wish").value="";say("Your lantern is in the garden");
+    const w={...pending,created_at:new Date().toISOString()};if(!wishes.some(o=>o.id===w.id))wishes.push(w);welcome(w);
+    pending=null;$("wish").value="";sheet(false);say("Your lantern is in the garden");
   }catch(e){say("Not saved, your words are still here: "+e.message)}
   $("release").disabled=false;
 };
@@ -50,23 +52,42 @@ function card(w){const a=document.createElement("article"),s=document.createElem
 function open(list){$("content").replaceChildren(...list.map(card));$("box").showModal()}
 $("all").onclick=()=>wishes.length?open([...wishes].reverse()):say("No wishes yet");
 
-const cv=$("sky"),x=cv.getContext("2d");let W,H,D;
-function size(){D=Math.min(devicePixelRatio,2);W=innerWidth;H=innerHeight;cv.width=W*D;cv.height=H*D;x.setTransform(D,0,0,D,0,0)}
-size();addEventListener("resize",size);
-const seed=s=>[...s].reduce((a,c)=>(a*31+c.charCodeAt(0))%9973,7)/9973;
-const flies=Array.from({length:30},()=>[Math.random(),.45+Math.random()*.45,Math.random()*6]);
-function pos(w,t){const a=seed(w.id),b=seed(w.id+"y");return[W*(.1+.8*a)+Math.sin(t/2+a*9)*14,H*(.17+.34*b)+Math.sin(t+b*9)*8]}
-const shown=()=>wishes.slice(-40); // the sky holds the newest 40; "All wishes" holds every one
-function lantern(px,py,c,s){x.shadowColor=x.fillStyle=c;x.shadowBlur=28;x.beginPath();x.moveTo(px-9*s,py-13*s);x.lineTo(px+9*s,py-13*s);x.lineTo(px+7*s,py+12*s);x.lineTo(px-7*s,py+12*s);x.fill();x.shadowBlur=0;x.fillStyle="#fff8d8";x.fillRect(px-3*s,py+5*s,6*s,6*s)}
-function draw(ms){
-  requestAnimationFrame(draw);const t=ms/1000,water=H*.6;
-  const g=x.createLinearGradient(0,0,0,H);g.addColorStop(0,"#06101f");g.addColorStop(.59,"#0d3029");g.addColorStop(.6,"#15423e");g.addColorStop(1,"#030d0c");x.fillStyle=g;x.fillRect(0,0,W,H);
-  x.fillStyle="#041510";for(let i=0;i<=W;i+=38){x.beginPath();x.arc(i,water,14+seed("bush"+i)*24,Math.PI,0);x.fill()}
-  flies.forEach(([a,b,p])=>{x.globalAlpha=.25+.7*Math.abs(Math.sin(t+p));x.fillStyle="#e6ff9a";x.beginPath();x.arc(a*W+Math.sin(t/3+p)*25,b*H+Math.cos(t/4+p)*15,1.7,0,7);x.fill()});x.globalAlpha=1;
-  shown().forEach(w=>{let[px,py]=pos(w,t);if(born[w.id])py=water+(py-water)*Math.min(1,(ms-born[w.id])/4500);
-    lantern(px,py,colors[w.author],1);x.globalAlpha=.2;x.fillStyle=colors[w.author];x.fillRect(px-8+Math.sin(t*2+px)*2,water+(water-py)*.3,16,3);x.globalAlpha=1});
+// The sky: up to three lanes of three lanterns. Lanterns in a lane share one speed, so they never collide.
+// With more wishes than places, each lantern that leaves the sky returns carrying the next waiting wish.
+const slots=[],seed=s=>[...s].reduce((a,c)=>(a*31+c.charCodeAt(0))%9973,7)/9973;
+let turn=0;
+const onScreen=id=>slots.some(s=>s.wish.id===id);
+function nextWish(){for(let i=0;i<wishes.length;i++){const w=wishes[turn++%wishes.length];if(!onScreen(w.id))return w}}
+function dress(slot,w){
+  slot.wish=w;const a=seed(w.id),b=seed(w.id+"size"),btn=slot.el.firstChild;
+  btn.className="lantern "+w.author;btn.setAttribute("aria-label","Open a wish from "+names[w.author]);
+  btn.style.setProperty("--w",Math.round(Math.min(innerWidth,480)*(.13+.09*b))+"px");
+  btn.style.setProperty("--sway",(4+a*4).toFixed(1)+"s");
 }
-requestAnimationFrame(draw);
-cv.onclick=e=>{const t=performance.now()/1000,w=shown().reverse().find(w=>{const[a,b]=pos(w,t);return Math.hypot(a-e.clientX,b-e.clientY)<30});if(w)open([w])};
+function add(w){
+  const n=slots.length,lane=n%3,row=Math.floor(n/3),dur=[58,68,63][lane];
+  const at=[[.5,.3,.14],[.18,.02,.82],[.82,.66,.48]][row][lane]; // where on its climb it starts
+  const el=document.createElement("div"),btn=document.createElement("button"),img=new Image();
+  el.className="lane";img.src="lantern.png";img.alt="";btn.type="button";btn.append(img);el.append(btn);
+  el.style.left=`calc(${[17,50,83][lane]}% - ${Math.min(innerWidth,480)*.085}px)`;
+  el.style.setProperty("--dur",dur+"s");el.style.setProperty("--delay",-(at*dur).toFixed(1)+"s");
+  el.style.setProperty("--rest",-(18+at*62)+"vh"); // still position when motion is reduced
+  const slot={el};slots.push(slot);dress(slot,w);
+  el.addEventListener("animationiteration",e=>{if(e.target!==el)return;el.classList.remove("enter");const w=nextWish();if(w)dress(slot,w)});
+  btn.onclick=()=>{el.classList.add("near");setTimeout(()=>open([slot.wish],el),350)};
+  $("sky").append(el);return slot;
+}
+function sync(){for(const w of wishes){if(slots.length>=9)break;if(!onScreen(w.id))add(w)}}
+// A new wish rises from just above the garden.
+function welcome(w){
+  let slot=slots.find(s=>s.wish.id===w.id);
+  if(!slot&&slots.length<9)slot=add(w);
+  if(!slot){slot=slots.reduce((a,b)=>a.el.getBoundingClientRect().top<b.el.getBoundingClientRect().top?a:b)}
+  dress(slot,w);const el=slot.el;el.classList.remove("enter");el.style.animation="none";void el.offsetWidth;
+  el.style.animation="";el.style.setProperty("--delay","-3s");el.classList.add("enter");
+}
+function sheet(on){$("sheet").hidden=!on;$("make").setAttribute("aria-expanded",on);$("make").textContent=on?"Not now":"Make a wish"}
+$("make").onclick=()=>sheet($("sheet").hidden);
+$("box").addEventListener("close",()=>document.querySelectorAll(".lane.near").forEach(e=>e.classList.remove("near")));
 addEventListener("hashchange",()=>location.reload());
 document.addEventListener("visibilitychange",load);setInterval(load,6000);enter();
